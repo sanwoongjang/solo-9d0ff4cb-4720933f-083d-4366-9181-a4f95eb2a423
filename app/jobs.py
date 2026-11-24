@@ -1,31 +1,34 @@
-"""Job orchestration for the reconciliation trial page.
+"""Debit-job orchestration against shared receipt batches.
 
-Each upload becomes a job directory::
+Each debit upload becomes a job directory under its receipt batch::
 
-    <DATA_DIR>/jobs/<job_id>/
-        debit.csv          uploaded debit rows
-        receipts.csv       uploaded receipt rows
-        result.csv         only exists once the join completed successfully
-        work/              scratch space for the operator (always emptied)
+    <DATA_DIR>/batches/<batch_id>/
+        receipts.csv          the shared receipt upload
+        buckets/              shared bucket tree (built once, read many times)
+        jobs/<job_id>/
+            debit.csv         uploaded debit rows
+            result.csv        only exists once the probe completed successfully
 
-A job runs in a background thread and publishes a snapshot of the operator
-statistics.  The download route refuses to serve anything until the operator
-has atomically published ``result.csv``.
+A job always runs in its own daemon thread.  If the batch is still bucketing,
+the thread parks on the batch's ready event instead of touching the recon
+threads of other batches; when bucketing finishes it starts probing the shared
+bucket tree read-only.  If the batch failed, the parked job fails as well with
+the batch's error and never writes a result.  The download route refuses to
+serve anything until the probe has atomically published ``result.csv``.
 """
 
 from __future__ import annotations
 
-import shutil
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import batches as batches_mod
 from . import external_join
 
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
-JOB_RETENTION_SECONDS = 24 * 3600
 
 
 class JobNotFound(KeyError):
@@ -35,6 +38,7 @@ class JobNotFound(KeyError):
 @dataclass
 class Job:
     job_id: str
+    batch: batches_mod.ReceiptBatch
     limit: int
     fault_after_writes: int | None
     root: Path
@@ -50,21 +54,16 @@ class Job:
         return self.root / "debit.csv"
 
     @property
-    def receipt_path(self) -> Path:
-        return self.root / "receipts.csv"
-
-    @property
     def result_path(self) -> Path:
         return self.root / "result.csv"
-
-    @property
-    def work_root(self) -> Path:
-        return self.root / "work"
 
     def snapshot(self) -> dict:
         with self._lock:
             payload = {
                 "job_id": self.job_id,
+                "batch_id": self.batch.batch_id,
+                "batch_state": self.batch.state,
+                "batch_error": self.batch.error if self.batch.state == "failed" else "",
                 "state": self.state,
                 "error": self.error,
                 "limit": self.limit,
@@ -80,46 +79,38 @@ class Job:
         return payload
 
     def _count_leftovers(self) -> int:
-        count = 0
-        if self.work_root.exists():
-            try:
-                count += sum(1 for _ in self.work_root.rglob("*"))
-            except FileNotFoundError:
-                # The operator removed its workspace between the two calls.
-                pass
+        # The probe only ever leaves a .part result file behind on failure.
         part = self.result_path.with_name(self.result_path.name + ".part")
         try:
-            if part.exists():
-                count += 1
+            return 1 if part.exists() else 0
         except FileNotFoundError:
-            pass
-        return count
+            return 0
 
 
 class JobManager:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, registry: batches_mod.BatchRegistry):
         self.data_dir = Path(data_dir)
-        self.jobs_dir = self.data_dir / "jobs"
-        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.registry = registry
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
-        self._cleanup_stale()
 
     # -- lifecycle ---------------------------------------------------------
-    def _cleanup_stale(self) -> None:
-        cutoff = time.time() - JOB_RETENTION_SECONDS
-        for entry in self.jobs_dir.iterdir():
-            try:
-                if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
-            except OSError:
-                continue
-
-    def create_job(self, limit: int, fault_after_writes: int | None) -> Job:
+    def create_job(
+        self,
+        batch: batches_mod.ReceiptBatch,
+        limit: int,
+        fault_after_writes: int | None,
+    ) -> Job:
         job_id = uuid.uuid4().hex
-        root = self.jobs_dir / job_id
-        (root / "work").mkdir(parents=True)
-        job = Job(job_id=job_id, limit=limit, fault_after_writes=fault_after_writes, root=root)
+        root = batch.jobs_dir / job_id
+        root.mkdir(parents=True, exist_ok=True)
+        job = Job(
+            job_id=job_id,
+            batch=batch,
+            limit=limit,
+            fault_after_writes=fault_after_writes,
+            root=root,
+        )
         with self._lock:
             self._jobs[job_id] = job
         return job
@@ -131,6 +122,11 @@ class JobManager:
             # A job can outlive a process restart only as leftover files.
             raise JobNotFound(job_id)
         return job
+
+    def _discard(self, job_id: str) -> None:
+        """Drop a job whose upload failed before its worker could start."""
+        with self._lock:
+            self._jobs.pop(job_id, None)
 
     def list_recent(self, n: int = 10) -> list[Job]:
         with self._lock:
@@ -145,17 +141,31 @@ class JobManager:
         thread.start()
 
     def _run(self, job: Job) -> None:
+        # Registration happened already; park here without occupying any other
+        # batch's worker.  Both outcomes (ready / failed) set the event.
+        job.batch.ready_event.wait()
+
+        if job.batch.state == batches_mod.FAILED:
+            self._fail(
+                job,
+                f"回执批次分桶失败，扣款作业无法执行：{job.batch.error}",
+                phase="aborted",
+            )
+            return
+
         with job._lock:
             job.state = "running"
-            job.stats = {"phase": "starting", "buffer_limit": job.limit,
-                         "peak_cached_records": 0}
+            job.stats = {
+                "phase": "starting",
+                "buffer_limit": job.limit,
+                "peak_cached_records": 0,
+            }
         try:
-            stats = external_join.reconcile(
+            stats = external_join.probe_with_buckets(
                 debit_path=job.debit_path,
-                receipt_path=job.receipt_path,
+                bucket_root=job.batch.bucket_root,
                 output_path=job.result_path,
                 limit=job.limit,
-                work_root=job.work_root,
                 progress=self._progress_writer(job),
                 fault_after_writes=job.fault_after_writes,
             )
@@ -178,17 +188,17 @@ class JobManager:
         return write
 
     @staticmethod
-    def _fail(job: Job, message: str) -> None:
-        # The operator publishes its final stats (including the failure) via
-        # the progress callback and has already removed its workspace and the
-        # .part result file.  Make sure that final snapshot survived, since a
-        # progress call may have been throttled away.
+    def _fail(job: Job, message: str, phase: str = "failed") -> None:
+        # The probe publishes its final stats (including the failure) via the
+        # progress callback and has already removed its .part file.  Make sure
+        # that final snapshot survived, since a progress call may have been
+        # throttled away.
         with job._lock:
             job.state = "failed"
             job.error = message
             job.finished_at = time.time()
             stats = dict(job.stats)
-            stats["phase"] = "failed"
+            stats["phase"] = phase
             stats.setdefault("error", message)
             job.stats = stats
 

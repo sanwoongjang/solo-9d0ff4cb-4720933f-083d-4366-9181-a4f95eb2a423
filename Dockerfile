@@ -25,8 +25,8 @@ VOLUME ["/data"]
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
 
-# A single worker keeps the in-process job registry coherent; threads let the
-# page poll while an operator thread is busy.  Job state is intentionally not
-# shared across processes for this trial page.
+# A single worker keeps the in-process batch/job registry coherent: receipt
+# batches are shared only within one process.  Threads let the page poll while
+# bucketing threads and per-job probe threads run concurrently.
 CMD ["gunicorn", "--workers", "1", "--threads", "8", \
      "--bind", "0.0.0.0:8000", "--access-logfile", "-", "wsgi:app"]

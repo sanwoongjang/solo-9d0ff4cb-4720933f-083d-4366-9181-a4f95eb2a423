@@ -2,31 +2,37 @@
 
 Design in one paragraph
 -----------------------
-The operator is a disk-partitioned hash join whose probe side streams:
+The operator is a disk-partitioned hash join whose probe side streams.  It is
+split into two independently callable phases so that one receipt upload can be
+bucketed once and then shared by many debit jobs:
 
-1. The receipt CSV is read **once, sequentially**.  Every receipt with a
-   non-empty transaction id is appended to a bucket file named after
-   ``sha256(txn_id)``.  Only the receipt currently being written is resident,
-   so the receipt pass caches at most 1 input record.
-2. The debit CSV is read **once, sequentially**.  For each debit we stream the
-   bucket file for its transaction id one receipt at a time.  Every receipt
-   whose transaction id is exactly equal is emitted as a pair; if the whole
-   bucket has been streamed and nothing matched, the receipt row number is
-   written as an empty field.  Because buckets are streamed rather than loaded,
-   a single transaction id with more receipts than the configured limit still
-   completes inside it: the probe never holds more than the current debit plus
-   the current receipt (2 records).
+1. :func:`build_buckets` reads the receipt CSV **once, sequentially** and
+   appends every receipt with a non-empty transaction id to a bucket file named
+   after ``sha256(txn_id)`` (``buckets/<2位散列>/<32位散列>.bucket``).  Only the
+   receipt currently being written is resident, so this pass caches at most
+   1 input record.  The bucket tree is meant to outlive the call and is *not*
+   deleted on success; on failure the whole tree is removed.
+2. :func:`probe_with_buckets` reads the debit CSV **once, sequentially**
+   against an existing bucket tree.  For each debit the matching bucket file is
+   streamed one receipt at a time.  Every receipt whose transaction id is
+   exactly equal is emitted as a pair; if the whole bucket has been streamed
+   and nothing matched, the receipt row number is written as an empty field.
+   Because buckets are streamed rather than loaded, a single transaction id
+   with more receipts than the configured limit still completes inside it:
+   the probe never holds more than the current debit plus ``limit - 1``
+   receipts.
 
-The configured limit is therefore a hard cap on simultaneously cached input
-records.  The honest measured peak for the run is reported in
-``RunStats.peak_cached_records`` and shown on the page; for small inputs it is
-below the cap, for a hot transaction id it reaches exactly the cap.
-
-Intermediate bucket files are always written under a private workspace
-directory that is removed in a ``finally`` block, also when a temporary-disk
+:func:`reconcile` keeps the original one-shot behaviour: it runs both phases in
+a private temporary workspace (used by the tests and ``scripts/bench_memory``)
+and removes that workspace in a ``finally`` block, also when a temporary-disk
 write fails.  The result CSV is written to a ``.part`` file next to its final
 name, flushed and fsynced, and only then atomically renamed -- so a download
 can never observe a partial result.
+
+The configured limit is therefore a hard cap on simultaneously cached input
+records during the probe.  The honest measured peak for the run is reported in
+``RunStats.peak_cached_records`` and shown on the page; for small inputs it is
+below the cap, for a hot transaction id it reaches exactly the cap.
 """
 
 from __future__ import annotations
@@ -59,7 +65,7 @@ class InputError(OperatorError):
 
 
 class SpillWriteError(OperatorError):
-    """A temporary/result file could not be written; workspace was cleaned."""
+    """A temporary/result file could not be written; scratch was cleaned."""
 
 
 class LimitError(OperatorError):
@@ -249,7 +255,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 class _BucketStore:
-    """Append receipts into one file per transaction-id hash.
+    """Append receipts into, and stream receipts from, one file per txn hash.
 
     Buckets are spread over 256 subdirectories so a large number of distinct
     transaction ids does not produce one giant directory.  Bucket I/O uses
@@ -260,18 +266,27 @@ class _BucketStore:
     At most :data:`MAX_OPEN_BUCKETS` append handles are kept open (an LRU), so
     the number of distinct transaction ids does not exhaust file descriptors.
     Handles, unlike cached CSV rows, are bookkeeping.
+
+    A store opened with ``create=False`` attaches read/append to a bucket tree
+    that an earlier :func:`build_buckets` call already finished.  Many probe
+    jobs share one such tree concurrently; probes only open files read-only.
     """
 
-    def __init__(self, root: Path, stats: RunStats, fault: _FaultInjector):
-        self.bucket_root = os.path.join(str(root), "buckets")
-        try:
-            os.makedirs(self.bucket_root, exist_ok=True)
-            # Pre-create the fan-out directories so appending a fresh bucket
-            # needs no directory creation syscall.
-            for i in range(BUCKET_FANOUT):
-                os.makedirs(os.path.join(self.bucket_root, f"{i:02x}"), exist_ok=True)
-        except OSError as exc:
-            raise SpillWriteError(f"无法创建临时分桶目录：{exc}") from exc
+    def __init__(self, root: Path, stats: RunStats, fault: "_FaultInjector",
+                 create: bool = True):
+        self.bucket_root = str(root)
+        if create:
+            try:
+                os.makedirs(self.bucket_root, exist_ok=True)
+                # Pre-create the fan-out directories so appending a fresh
+                # bucket needs no directory creation syscall.
+                for i in range(BUCKET_FANOUT):
+                    os.makedirs(os.path.join(self.bucket_root, f"{i:02x}"),
+                                exist_ok=True)
+            except OSError as exc:
+                raise SpillWriteError(f"无法创建临时分桶目录：{exc}") from exc
+        elif not os.path.isdir(self.bucket_root):
+            raise InputError("回执分桶目录不存在或尚未分桶完成")
         self.stats = stats
         self.fault = fault
         self._handles: OrderedDict[str, int] = OrderedDict()
@@ -285,7 +300,9 @@ class _BucketStore:
 
         Only ``chunk_bytes`` of raw bytes is read at a time, so a bucket with
         more receipts than the configured limit is consumed in bounded space.
-        Nothing is retained after the generator finishes.
+        Nothing is retained after the generator finishes.  Safe to call
+        concurrently from several probe threads: every call opens its own
+        read-only descriptor and never writes.
         """
         try:
             fd = os.open(self.path_for(txn_id), os.O_RDONLY)
@@ -403,45 +420,8 @@ def _open_result_writer(part_path: Path):
     return fh, csv.writer(fh, lineterminator="\n")
 
 
-def reconcile(
-    debit_path: Path,
-    receipt_path: Path,
-    output_path: Path,
-    limit: int,
-    work_root: Path,
-    progress: Callable[[dict], None] | None = None,
-    fault_after_writes: int | None = None,
-) -> RunStats:
-    """Run the external left join and return statistics.
-
-    ``debit_path`` and ``receipt_path`` are each read exactly once,
-    sequentially.  ``output_path`` only appears once complete.  On any
-    failure all intermediate files (and any partial result) are removed.
-    """
-    debit_path = Path(debit_path)
-    receipt_path = Path(receipt_path)
-    output_path = Path(output_path)
-    work_root = Path(work_root)
-
-    if limit < MIN_BUFFER_LIMIT:
-        raise LimitError(f"缓存上限至少为 {MIN_BUFFER_LIMIT} 条，收到 {limit}")
-    if not debit_path.is_file():
-        raise InputError("扣款 CSV 不存在")
-    if not receipt_path.is_file():
-        raise InputError("回执 CSV 不存在")
-
-    stats = RunStats(buffer_limit=limit)
-    budget = _RecordBudget(limit, stats)
-    fault = _FaultInjector(fault_after_writes)
-
-    try:
-        work_root.mkdir(parents=True, exist_ok=True)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        workspace = Path(tempfile.mkdtemp(prefix="recon-", dir=str(work_root)))
-    except OSError as exc:
-        raise SpillWriteError(f"无法创建临时工作目录：{exc}") from exc
-
-    part_path = output_path.with_name(output_path.name + ".part")
+def _make_progress(progress: Callable[[dict], None] | None, stats: RunStats):
+    """Throttle stats publishing to ~7 updates/second; ``force`` bypasses it."""
     last_progress = [0.0]
 
     def emit(phase: str, force: bool = False) -> None:
@@ -453,12 +433,50 @@ def reconcile(
             last_progress[0] = now
             progress(stats.as_dict())
 
+    return emit
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: receipt bucketing (one sequential pass, shared across jobs)
+# ---------------------------------------------------------------------------
+
+
+def build_buckets(
+    receipt_path: Path,
+    bucket_root: Path,
+    progress: Callable[[dict], None] | None = None,
+    fault_after_writes: int | None = None,
+    stats: RunStats | None = None,
+    fault: "_FaultInjector | None" = None,
+    phase_label: str = "bucketing",
+) -> RunStats:
+    """Read ``receipt_path`` once and spill every non-empty-txn receipt to disk.
+
+    The bucket tree under ``bucket_root`` is kept on success so later probe
+    jobs share it.  On any failure the whole tree is removed and the failure is
+    re-raised; callers should mark their batch failed and reject further jobs.
+
+    ``stats``/``fault`` can be supplied by :func:`reconcile` to accumulate both
+    phases into one report and one cumulative write-failure budget.
+    """
+    receipt_path = Path(receipt_path)
+    bucket_root = Path(bucket_root)
+    if not receipt_path.is_file():
+        raise InputError("回执 CSV 不存在")
+
+    own_stats = stats is None
+    if stats is None:
+        stats = RunStats()
+    if fault is None:
+        fault = _FaultInjector(fault_after_writes)
+    # The bucketing pass only ever holds the receipt it is currently writing.
+    budget = _RecordBudget(limit=1, stats=stats)
+    emit = _make_progress(progress, stats)
+
+    store = _BucketStore(bucket_root, stats, fault, create=True)
     success = False
-    store = _BucketStore(workspace, stats, fault)
-    out_fh = None
     try:
-        # ---- Pass 1 over receipts: hash-partition onto disk ---------------
-        emit("receipts", force=True)
+        emit(phase_label, force=True)
         for rec in read_csv_records(receipt_path, "回执"):
             stats.receipt_rows_read += 1
             if not rec.txn_id:
@@ -470,18 +488,88 @@ def reconcile(
             finally:
                 budget.release(1)
             if stats.receipt_rows_read % 5000 == 0:
-                emit("receipts")
+                emit(phase_label)
         store.close_all()
         stats.intermediate_files_created = store.count_files()
-        emit("debits", force=True)
+        success = True
+        if own_stats:
+            stats.phase = "bucketed"
+        emit(stats.phase or "bucketed", force=True)
+        return stats
+    except OperatorError as exc:
+        stats.error = str(exc)
+        raise
+    except OSError as exc:
+        stats.error = f"临时盘写入失败：{exc}"
+        raise SpillWriteError(stats.error) from exc
+    finally:
+        store.abort()
+        if not success:
+            # A half-built bucket tree is poison: every probe would silently
+            # miss receipts.  Remove the whole tree before surfacing the error.
+            shutil.rmtree(bucket_root, ignore_errors=True)
+            stats.cleaned_up = not os.path.exists(bucket_root)
+            stats.phase = "failed"
+            if progress is not None:
+                progress(stats.as_dict())
+        elif own_stats:
+            stats.cleaned_up = True
 
-        # ---- Pass 2 over debits: stream the matching bucket ---------------
+
+# ---------------------------------------------------------------------------
+# Phase 2: debit probe against an existing bucket tree
+# ---------------------------------------------------------------------------
+
+
+def probe_with_buckets(
+    debit_path: Path,
+    bucket_root: Path,
+    output_path: Path,
+    limit: int,
+    progress: Callable[[dict], None] | None = None,
+    fault_after_writes: int | None = None,
+    stats: RunStats | None = None,
+    fault: "_FaultInjector | None" = None,
+) -> RunStats:
+    """Stream ``debit_path`` once against a finished bucket tree.
+
+    ``output_path`` only appears once complete (``.part`` + fsync + atomic
+    rename).  The bucket tree is read-only here and is never deleted.
+
+    ``stats``/``fault`` can be supplied by :func:`reconcile` so both phases
+    share one report and one cumulative write-failure budget.
+    """
+    debit_path = Path(debit_path)
+    bucket_root = Path(bucket_root)
+    output_path = Path(output_path)
+
+    if limit < MIN_BUFFER_LIMIT:
+        raise LimitError(f"缓存上限至少为 {MIN_BUFFER_LIMIT} 条，收到 {limit}")
+    if not debit_path.is_file():
+        raise InputError("扣款 CSV 不存在")
+
+    own_stats = stats is None
+    if stats is None:
+        stats = RunStats(buffer_limit=limit)
+    if fault is None:
+        fault = _FaultInjector(fault_after_writes)
+    budget = _RecordBudget(limit, stats)
+    emit = _make_progress(progress, stats)
+
+    part_path = output_path.with_name(output_path.name + ".part")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Attach to the shared, already-finished bucket tree without creating dirs.
+    store = _BucketStore(bucket_root, stats, fault, create=False)
+    out_fh = None
+    success = False
+    try:
         # The current debit is held, and its bucket is compared in chunks of
         # ``limit - 1`` receipts, so the configured limit is exactly what
         # bounds the working set.  A hot transaction id with more receipts
         # than the limit is consumed chunk by chunk and still completes
         # inside the limit.
         chunk_size = limit - 1
+        emit("debits", force=True)
         out_fh, out_writer = _open_result_writer(part_path)
         try:
             out_writer.writerow(OUTPUT_HEADER)
@@ -545,7 +633,9 @@ def reconcile(
         except OSError as exc:
             raise SpillWriteError(f"结果文件定名失败：{exc}") from exc
         success = True
-        emit("done", force=True)
+        if own_stats:
+            stats.phase = "done"
+        emit(stats.phase or "done", force=True)
         return stats
     except OperatorError as exc:
         stats.error = str(exc)
@@ -555,7 +645,6 @@ def reconcile(
         stats.error = f"临时盘写入失败：{exc}"
         raise SpillWriteError(stats.error) from exc
     finally:
-        store.abort()
         if out_fh is not None:
             try:
                 out_fh.close()
@@ -568,12 +657,96 @@ def reconcile(
                 pass
             except OSError:
                 pass
+            stats.cleaned_up = not part_path.exists()
+            stats.phase = "failed"
+            if progress is not None:
+                progress(stats.as_dict())
+        elif own_stats:
+            stats.cleaned_up = True
+
+
+# ---------------------------------------------------------------------------
+# One-shot composition: both phases inside a private scratch workspace
+# ---------------------------------------------------------------------------
+
+
+def reconcile(
+    debit_path: Path,
+    receipt_path: Path,
+    output_path: Path,
+    limit: int,
+    work_root: Path,
+    progress: Callable[[dict], None] | None = None,
+    fault_after_writes: int | None = None,
+) -> RunStats:
+    """Run the external left join end to end and return statistics.
+
+    Thin composition of :func:`build_buckets` + :func:`probe_with_buckets`
+    inside a private temporary workspace.  ``debit_path`` and ``receipt_path``
+    are each read exactly once, sequentially; ``output_path`` only appears once
+    complete.  On any failure all intermediate files (and any partial result)
+    are removed, including the scratch workspace.
+    """
+    debit_path = Path(debit_path)
+    receipt_path = Path(receipt_path)
+    output_path = Path(output_path)
+    work_root = Path(work_root)
+
+    if limit < MIN_BUFFER_LIMIT:
+        raise LimitError(f"缓存上限至少为 {MIN_BUFFER_LIMIT} 条，收到 {limit}")
+    if not debit_path.is_file():
+        raise InputError("扣款 CSV 不存在")
+    if not receipt_path.is_file():
+        raise InputError("回执 CSV 不存在")
+
+    # One cumulative fault counter across both phases, like a real disk that
+    # stays broken after its first rejected write, and one combined report.
+    stats = RunStats(buffer_limit=limit)
+    fault = _FaultInjector(fault_after_writes)
+
+    try:
+        work_root.mkdir(parents=True, exist_ok=True)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        workspace = Path(tempfile.mkdtemp(prefix="recon-", dir=str(work_root)))
+    except OSError as exc:
+        raise SpillWriteError(f"无法创建临时工作目录：{exc}") from exc
+
+    bucket_root = workspace / "buckets"
+    try:
+        # Pass 1 keeps the legacy phase label ("receipts") for existing
+        # dashboards/tests; the standalone build uses "bucketing".
+        build_buckets(
+            receipt_path=receipt_path,
+            bucket_root=bucket_root,
+            progress=progress,
+            stats=stats,
+            fault=fault,
+            phase_label="receipts",
+        )
+        probe_with_buckets(
+            debit_path=debit_path,
+            bucket_root=bucket_root,
+            output_path=output_path,
+            limit=limit,
+            progress=progress,
+            stats=stats,
+            fault=fault,
+        )
+        stats.phase = "done"
+        stats.cleaned_up = not os.path.exists(workspace)
+        if progress is not None:
+            progress(stats.as_dict())
+        return stats
+    except OperatorError as exc:
+        stats.error = str(exc)
+        raise
+    finally:
+        # The build phase already removes the bucket tree on failure; this
+        # also sweeps a tree left behind by a probe-side failure or interruption.
         shutil.rmtree(workspace, ignore_errors=True)
         # Report cleanup only if the scratch tree really is gone, so the page
         # never claims a clean run when a file survived.
         stats.cleaned_up = not os.path.exists(workspace)
-        # Publish the final (possibly partial) numbers, including on failure,
-        # so the page can show how far the run got and the real peak.
-        stats.phase = "done" if success else "failed"
-        if progress is not None:
+        stats.phase = "failed" if stats.error else stats.phase
+        if progress is not None and stats.error:
             progress(stats.as_dict())
